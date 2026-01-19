@@ -1,0 +1,216 @@
+name: Deploy Staging
+
+on:
+  push:
+    branches:
+      - staging
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build app
+        run: npm run build --workspace=app
+        env:
+          VITE_APP_VERSION: ${{ github.sha }}
+          VITE_BUILD_TIME: ${{ github.event.head_commit.timestamp }}
+          VITE_COMMIT_HASH: ${{ github.sha }}
+          VITE_BRANCH: staging
+          MODE: staging
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-build
+          path: app/dist
+          retention-days: 7
+
+  deploy:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build]
+    environment:
+      name: staging
+      url: ${{ steps.deploy.outputs.url }}
+    
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-build
+          path: app/dist
+
+      # Option 1: Cloudflare Pages
+      - name: Deploy to Cloudflare Pages
+        id: deploy-cloudflare
+        if: ${{ vars.DEPLOY_PROVIDER == 'cloudflare' }}
+        uses: cloudflare/pages-action@v1
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          projectName: ${{ vars.CLOUDFLARE_PROJECT_NAME }}
+          directory: app/dist
+          branch: staging
+
+      # Option 2: Vercel
+      - name: Deploy to Vercel
+        id: deploy-vercel
+        if: ${{ vars.DEPLOY_PROVIDER == 'vercel' }}
+        uses: amondnet/vercel-action@v25
+        with:
+          vercel-token: ${{ secrets.VERCEL_TOKEN }}
+          vercel-org-id: ${{ secrets.VERCEL_ORG_ID }}
+          vercel-project-id: ${{ secrets.VERCEL_PROJECT_ID }}
+          working-directory: app
+
+      # Option 3: Netlify
+      - name: Deploy to Netlify
+        id: deploy-netlify
+        if: ${{ vars.DEPLOY_PROVIDER == 'netlify' }}
+        uses: nwtgck/actions-netlify@v2
+        with:
+          publish-dir: app/dist
+          production-deploy: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          deploy-message: "Staging deployment from ${{ github.sha }}"
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+
+      - name: Set deployment URL
+        id: deploy
+        run: |
+          if [ "${{ vars.DEPLOY_PROVIDER }}" = "cloudflare" ]; then
+            echo "url=${{ steps.deploy-cloudflare.outputs.url }}" >> $GITHUB_OUTPUT
+          elif [ "${{ vars.DEPLOY_PROVIDER }}" = "vercel" ]; then
+            echo "url=${{ steps.deploy-vercel.outputs.preview-url }}" >> $GITHUB_OUTPUT
+          elif [ "${{ vars.DEPLOY_PROVIDER }}" = "netlify" ]; then
+            echo "url=${{ steps.deploy-netlify.outputs.deploy-url }}" >> $GITHUB_OUTPUT
+          else
+            echo "url=https://staging.example.com" >> $GITHUB_OUTPUT
+          fi
+
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: [deploy]
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright
+        run: npx playwright install --with-deps chromium
+
+      - name: Wait for deployment
+        run: sleep 30
+
+      - name: Run smoke tests
+        run: npx playwright test --project=smoke
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ needs.deploy.outputs.url }}
+
+      - name: Run screenshot tests
+        run: npx playwright test --project=screenshots
+        env:
+          SCREENSHOT_BASE_URL: ${{ needs.deploy.outputs.url }}
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-test-results
+          path: |
+            playwright-report
+            playwright-screenshots
+          retention-days: 30
+
+  notify:
+    name: Notify
+    runs-on: ubuntu-latest
+    needs: [deploy, smoke-tests]
+    if: always()
+    
+    steps:
+      - name: Determine status
+        id: status
+        run: |
+          if [ "${{ needs.smoke-tests.result }}" = "success" ]; then
+            echo "emoji=✅" >> $GITHUB_OUTPUT
+            echo "status=success" >> $GITHUB_OUTPUT
+            echo "message=Staging deployment successful!" >> $GITHUB_OUTPUT
+          else
+            echo "emoji=⚠️" >> $GITHUB_OUTPUT
+            echo "status=warning" >> $GITHUB_OUTPUT
+            echo "message=Staging deployed but smoke tests failed" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Get commit info
+        id: commit
+        run: |
+          echo "message=${{ github.event.head_commit.message }}" >> $GITHUB_OUTPUT
+          echo "author=${{ github.event.head_commit.author.name }}" >> $GITHUB_OUTPUT
+
+      - name: Send Telegram notification
+        if: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && vars.TELEGRAM_CHAT_ID != '' }}
+        run: |
+          MESSAGE="${{ steps.status.outputs.emoji }} *Staging Deployment*
+
+          ${{ steps.status.outputs.message }}
+
+          📦 *Commit:* \`${{ github.sha }}\`
+          ✍️ *Author:* ${{ steps.commit.outputs.author }}
+          📝 *Message:* ${{ steps.commit.outputs.message }}
+
+          🔗 *URL:* ${{ needs.deploy.outputs.url }}
+          📊 *Workflow:* [View Run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d "chat_id=${{ vars.TELEGRAM_CHAT_ID }}" \
+            -d "text=$MESSAGE" \
+            -d "parse_mode=Markdown" \
+            -d "disable_web_page_preview=true"
+
+      - name: Create deployment summary
+        run: |
+          echo "## Staging Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Status | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Deployment | ${{ steps.status.outputs.emoji }} ${{ steps.status.outputs.status }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| URL | ${{ needs.deploy.outputs.url }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Smoke Tests | ${{ needs.smoke-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+

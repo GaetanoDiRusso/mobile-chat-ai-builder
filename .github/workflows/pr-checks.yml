@@ -1,0 +1,255 @@
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches:
+      - staging
+      - main
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  lint-and-typecheck:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint --workspace=app
+
+      - name: Run TypeScript check
+        run: npm run typecheck --workspace=app
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build app
+        run: npm run build --workspace=app
+        env:
+          VITE_APP_VERSION: ${{ github.sha }}
+          VITE_BUILD_TIME: ${{ github.event.pull_request.updated_at }}
+          VITE_COMMIT_HASH: ${{ github.sha }}
+          VITE_BRANCH: ${{ github.head_ref }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: app/dist
+          retention-days: 7
+
+  # Deploy preview (Cloudflare Pages example)
+  # Uncomment and configure for your provider
+  deploy-preview:
+    name: Deploy Preview
+    runs-on: ubuntu-latest
+    needs: [build]
+    # Only run if Cloudflare is configured
+    if: ${{ vars.CLOUDFLARE_PROJECT_NAME != '' }}
+    
+    outputs:
+      preview_url: ${{ steps.deploy.outputs.url }}
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build
+        uses: actions/download-artifact@v4
+        with:
+          name: build
+          path: app/dist
+
+      - name: Deploy to Cloudflare Pages
+        id: deploy
+        uses: cloudflare/pages-action@v1
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          projectName: ${{ vars.CLOUDFLARE_PROJECT_NAME }}
+          directory: app/dist
+          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comment PR with preview URL
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const previewUrl = '${{ steps.deploy.outputs.url }}';
+            const body = `## 🌐 Preview Deployment
+
+            | Environment | URL |
+            |------------|-----|
+            | Preview | ${previewUrl} |
+
+            The preview will be updated on each push to this PR.`;
+
+            // Find existing comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('Preview Deployment')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body
+              });
+            }
+
+  screenshots:
+    name: Playwright Screenshots
+    runs-on: ubuntu-latest
+    needs: [build]
+    # Run if either preview deployed OR we're testing locally
+    if: ${{ always() && needs.build.result == 'success' }}
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download build
+        uses: actions/download-artifact@v4
+        with:
+          name: build
+          path: app/dist
+
+      - name: Install Playwright
+        run: npx playwright install --with-deps chromium
+
+      - name: Start preview server
+        run: |
+          cd app
+          npx vite preview --port 4173 &
+          sleep 5
+        env:
+          CI: true
+
+      - name: Run Playwright screenshots
+        run: npx playwright test --project=screenshots
+        env:
+          SCREENSHOT_BASE_URL: http://localhost:4173
+
+      - name: Upload screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: playwright-screenshots
+          retention-days: 30
+
+      - name: Add screenshots to PR comment
+        uses: actions/github-script@v7
+        if: ${{ always() }}
+        with:
+          script: |
+            const artifactUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            
+            const body = `## 📸 Screenshots
+
+            Screenshots have been captured for this PR.
+            
+            [View Screenshots Artifact](${artifactUrl})
+
+            The screenshots artifact will be available for 30 days.`;
+
+            // Append to existing preview comment or create new
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existingComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('Screenshots')
+            );
+
+            if (!existingComment) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body
+              });
+            }
+
+  notify-telegram:
+    name: Notify Telegram
+    runs-on: ubuntu-latest
+    needs: [build, deploy-preview, screenshots]
+    if: ${{ always() && github.event.pull_request.user.login == 'github-actions[bot]' }}
+    
+    steps:
+      - name: Send Telegram notification
+        if: ${{ secrets.ORCHESTRATOR_URL != '' }}
+        continue-on-error: true
+        run: |
+          PREVIEW_URL="${{ needs.deploy-preview.outputs.preview_url }}"
+          
+          if [ -z "$PREVIEW_URL" ]; then
+            PREVIEW_URL="No preview available"
+          fi
+          
+          curl -X POST "${{ secrets.ORCHESTRATOR_URL }}/api/callback/agent" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "type": "preview_ready",
+              "telegram_chat_id": "${{ github.event.pull_request.body }}",
+              "data": {
+                "preview_url": "'"$PREVIEW_URL"'",
+                "pr_number": ${{ github.event.pull_request.number }},
+                "pr_url": "${{ github.event.pull_request.html_url }}"
+              }
+            }'
+

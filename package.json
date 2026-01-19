@@ -1,0 +1,43 @@
+{
+  "name": "mobile-chat-ai-builder",
+  "version": "1.0.0",
+  "description": "Chat-driven coding agent MVP - Build apps through Telegram commands",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "workspaces": [
+    "app",
+    "services/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=app",
+    "dev:orchestrator": "npm run dev --workspace=services/orchestrator",
+    "build": "npm run build --workspace=app",
+    "build:all": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,json,md}\"",
+    "prepare": "husky || true"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.42.0",
+    "@types/node": "^20.10.0",
+    "husky": "^9.0.0",
+    "prettier": "^3.2.0",
+    "typescript": "^5.3.0"
+  },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "telegram-bot",
+    "github-actions",
+    "automation"
+  ],
+  "author": "",
+  "license": "MIT"
+}
+

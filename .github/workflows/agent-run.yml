@@ -1,0 +1,245 @@
+name: AI Agent Run
+
+# Triggered via repository_dispatch from orchestrator or manual workflow_dispatch
+on:
+  repository_dispatch:
+    types: [agent-task]
+  workflow_dispatch:
+    inputs:
+      task_description:
+        description: 'Task description for the agent'
+        required: true
+        type: string
+      requested_by:
+        description: 'Username who requested the task'
+        required: true
+        type: string
+      branch_name:
+        description: 'Branch name for the changes'
+        required: true
+        type: string
+      target_branch:
+        description: 'Target branch for the PR'
+        required: false
+        default: 'staging'
+        type: string
+      telegram_chat_id:
+        description: 'Telegram chat ID for notifications'
+        required: false
+        type: string
+      telegram_message_id:
+        description: 'Telegram message ID to update'
+        required: false
+        type: string
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    
+    steps:
+      - name: Extract inputs
+        id: inputs
+        run: |
+          # Handle both repository_dispatch and workflow_dispatch
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            echo "task_description=${{ github.event.client_payload.task_description }}" >> $GITHUB_OUTPUT
+            echo "requested_by=${{ github.event.client_payload.requested_by }}" >> $GITHUB_OUTPUT
+            echo "branch_name=${{ github.event.client_payload.branch_name }}" >> $GITHUB_OUTPUT
+            echo "target_branch=${{ github.event.client_payload.target_branch }}" >> $GITHUB_OUTPUT
+            echo "telegram_chat_id=${{ github.event.client_payload.telegram_chat_id }}" >> $GITHUB_OUTPUT
+            echo "telegram_message_id=${{ github.event.client_payload.telegram_message_id }}" >> $GITHUB_OUTPUT
+          else
+            echo "task_description=${{ inputs.task_description }}" >> $GITHUB_OUTPUT
+            echo "requested_by=${{ inputs.requested_by }}" >> $GITHUB_OUTPUT
+            echo "branch_name=${{ inputs.branch_name }}" >> $GITHUB_OUTPUT
+            echo "target_branch=${{ inputs.target_branch }}" >> $GITHUB_OUTPUT
+            echo "telegram_chat_id=${{ inputs.telegram_chat_id }}" >> $GITHUB_OUTPUT
+            echo "telegram_message_id=${{ inputs.telegram_message_id }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create task specification file
+        run: |
+          mkdir -p .agent
+          cat > .agent/task.md << 'EOF'
+          # Agent Task
+
+          ## Description
+          ${{ steps.inputs.outputs.task_description }}
+
+          ## Requirements
+          - Implement the feature as described
+          - Follow existing code patterns and styles
+          - Ensure TypeScript types are correct
+          - Keep changes minimal and focused
+
+          ## Context
+          - Requested by: ${{ steps.inputs.outputs.requested_by }}
+          - Branch: ${{ steps.inputs.outputs.branch_name }}
+          - Target: ${{ steps.inputs.outputs.target_branch }}
+          EOF
+
+      - name: Create feature branch
+        run: |
+          git config user.name "AI Agent"
+          git config user.email "ai-agent@github.actions"
+          git checkout -b "${{ steps.inputs.outputs.branch_name }}"
+
+      - name: Build agent
+        run: npm run build --workspace=services/agent
+
+      - name: Run agent
+        id: agent
+        run: |
+          cd services/agent
+          node dist/index.js run \
+            --task ../../.agent/task.md \
+            --output ../.. \
+            --provider mock
+
+      - name: Run linting
+        id: lint
+        continue-on-error: true
+        run: npm run lint --workspace=app || echo "lint_failed=true" >> $GITHUB_OUTPUT
+
+      - name: Run type checking
+        id: typecheck
+        continue-on-error: true
+        run: npm run typecheck --workspace=app || echo "typecheck_failed=true" >> $GITHUB_OUTPUT
+
+      - name: Build app
+        id: build
+        continue-on-error: true
+        run: npm run build --workspace=app || echo "build_failed=true" >> $GITHUB_OUTPUT
+
+      - name: Commit changes
+        id: commit
+        run: |
+          # Remove task file from commit
+          rm -rf .agent
+          
+          # Stage all changes
+          git add -A
+          
+          # Check if there are changes to commit
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          else
+            git commit -m "feat: ${{ steps.inputs.outputs.task_description }}" \
+              -m "Requested by: ${{ steps.inputs.outputs.requested_by }}" \
+              -m "Generated by AI Agent"
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Push branch
+        if: steps.commit.outputs.has_changes == 'true'
+        run: |
+          git push origin "${{ steps.inputs.outputs.branch_name }}"
+
+      - name: Create Pull Request
+        if: steps.commit.outputs.has_changes == 'true'
+        id: create-pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Create PR body
+          PR_BODY=$(cat << 'EOF'
+          ## 🤖 AI-Generated Changes
+
+          **Task:** ${{ steps.inputs.outputs.task_description }}
+
+          **Requested by:** @${{ steps.inputs.outputs.requested_by }}
+
+          ---
+
+          ### Checks
+          - Lint: ${{ steps.lint.outputs.lint_failed == 'true' && '❌ Failed' || '✅ Passed' }}
+          - TypeScript: ${{ steps.typecheck.outputs.typecheck_failed == 'true' && '❌ Failed' || '✅ Passed' }}
+          - Build: ${{ steps.build.outputs.build_failed == 'true' && '❌ Failed' || '✅ Passed' }}
+
+          ---
+
+          > This PR was automatically generated by the AI coding agent.
+          > Please review the changes carefully before merging.
+          EOF
+          )
+
+          # Create the PR
+          PR_URL=$(gh pr create \
+            --title "feat: ${{ steps.inputs.outputs.task_description }}" \
+            --body "$PR_BODY" \
+            --base "${{ steps.inputs.outputs.target_branch }}" \
+            --head "${{ steps.inputs.outputs.branch_name }}" \
+            --label "ai-generated")
+
+          echo "pr_url=$PR_URL" >> $GITHUB_OUTPUT
+          
+          # Extract PR number
+          PR_NUMBER=$(echo "$PR_URL" | grep -oE '[0-9]+$')
+          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+
+      - name: Notify orchestrator (PR created)
+        if: steps.commit.outputs.has_changes == 'true' && steps.inputs.outputs.telegram_chat_id != ''
+        continue-on-error: true
+        run: |
+          curl -X POST "${{ secrets.ORCHESTRATOR_URL }}/api/callback/agent" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "type": "pr_created",
+              "telegram_chat_id": "${{ steps.inputs.outputs.telegram_chat_id }}",
+              "telegram_message_id": "${{ steps.inputs.outputs.telegram_message_id }}",
+              "data": {
+                "pr_number": ${{ steps.create-pr.outputs.pr_number }},
+                "pr_url": "${{ steps.create-pr.outputs.pr_url }}",
+                "branch_name": "${{ steps.inputs.outputs.branch_name }}"
+              }
+            }'
+
+      - name: Notify orchestrator (no changes)
+        if: steps.commit.outputs.has_changes != 'true' && steps.inputs.outputs.telegram_chat_id != ''
+        continue-on-error: true
+        run: |
+          curl -X POST "${{ secrets.ORCHESTRATOR_URL }}/api/callback/agent" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "type": "error",
+              "telegram_chat_id": "${{ steps.inputs.outputs.telegram_chat_id }}",
+              "telegram_message_id": "${{ steps.inputs.outputs.telegram_message_id }}",
+              "data": {
+                "error_message": "Agent completed but no changes were generated."
+              }
+            }'
+
+      - name: Summary
+        run: |
+          echo "## Agent Run Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Task:** ${{ steps.inputs.outputs.task_description }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** ${{ steps.inputs.outputs.branch_name }}" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.commit.outputs.has_changes }}" = "true" ]; then
+            echo "**PR:** ${{ steps.create-pr.outputs.pr_url }}" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "**Result:** No changes generated" >> $GITHUB_STEP_SUMMARY
+          fi
+
