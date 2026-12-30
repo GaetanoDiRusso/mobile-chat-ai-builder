@@ -2,8 +2,6 @@
 
 A complete MVP for a chat-driven coding agent that builds features through conversation. Send a Telegram message describing what you want, and an AI agent will implement it, create a PR, and deploy a preview.
 
-![Architecture](docs/architecture-diagram.svg)
-
 ## Features
 
 - 💬 **Telegram Bot**: Send commands to trigger feature development
